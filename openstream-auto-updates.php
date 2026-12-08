@@ -3,7 +3,7 @@
  * Plugin Name: Openstream Auto-Update Guard
  * Plugin URI:  https://github.com/openstream/wp-auto-update-guard
  * Description: Safe WordPress auto-updates: core minor/security releases only, plugins and themes only within the same major version, translations along with them or weekly. Plugins wait for the version they depend on, themes and their paid add-ons only move together; a site check after each run rolls back what broke it. Works in Git checkouts and can commit and push the updates straight from production.
- * Version:     1.26.0
+ * Version:     1.27.0
  * Author:      Openstream Internet Solutions
  * Author URI:  https://www.openstream.ch
  * License:     GPL-2.0-or-later
@@ -972,26 +972,82 @@ function openstream_auto_update_restore_locale(): void
     unset($GLOBALS['openstream_auto_update_switched'], $GLOBALS['openstream_auto_update_locale']);
 }
 
-// WordPress does NOT send the plugin/theme mail when core was updated in the same run
-// (WP_Automatic_Updater::run: core ? after_core_update : after_plugin_theme_update).
-// Send the original WordPress mail afterwards – same texts/translation, same recipient filters.
-add_action('automatic_updates_complete', 'openstream_auto_update_plugin_mail_after_core', 10);
+// Update mails at the very end of the run.
+//
+// WordPress sends its mails in the middle of the run, through whatever mail plugin is
+// active – right after that plugin may have updated itself. Its classes from before the
+// update are still loaded next to the new files, and a fatal error there ended the whole
+// run (seen in practice: FluentSMTP 2.4.5 → 2.5.0, "Class ServerReplies not found"): no
+// site check, no commit, no log. So the mails are held back during the run and sent once
+// site check, commit and log are done, each in its own try/catch.
+// This also sends the plugin/theme mail when core was updated in the same run (WordPress
+// skips it then: WP_Automatic_Updater::run calls after_core_update OR after_plugin_theme_update).
 
+foreach (['auto_plugin_update_send_email', 'auto_theme_update_send_email'] as $openstream_hook) {
+    add_filter($openstream_hook, static function ($send) {
+        return empty($GLOBALS['openstream_auto_update_mail_now']) ? false : $send;
+    }, 100);
+}
+unset($openstream_hook);
+
+/** Core mail: remember WordPress' arguments and send it later (send_email is protected). */
+add_filter('auto_core_update_send_email', static function ($send, $type = '', $core_update = null, $result = null) {
+    if (!empty($GLOBALS['openstream_auto_update_mail_now'])) {
+        return $send;
+    }
+    if ($send) {
+        $GLOBALS['openstream_auto_update_core_mail'] = [$type, $core_update, $result];
+    }
+    return false;
+}, 100, 4);
+
+add_action('automatic_updates_complete', 'openstream_auto_update_send_mails', 40);
+
+/** wp_mail() that cannot end the run: a mail plugin may be half-updated in this request. */
+function openstream_auto_update_safe_mail(...$args): bool
+{
+    try {
+        return (bool) wp_mail(...$args);
+    } catch (Throwable $e) {
+        error_log('[openstream-auto-updates] mail failed: ' . $e->getMessage());
+        return false;
+    }
+}
+
+/** Name kept from 1.25.0 and earlier (only the core case was handled then). */
 function openstream_auto_update_plugin_mail_after_core($results): void
 {
-    if (!is_array($results) || empty($results['core']) || (empty($results['plugin']) && empty($results['theme']))) {
+    openstream_auto_update_send_mails($results);
+}
+
+function openstream_auto_update_send_mails($results): void
+{
+    if (!class_exists('WP_Automatic_Updater')) {
         return;
     }
-    if (!class_exists('WP_Automatic_Updater') || !method_exists('WP_Automatic_Updater', 'after_plugin_theme_update')) {
-        return;
+    $GLOBALS['openstream_auto_update_mail_now'] = true;
+    $core = $GLOBALS['openstream_auto_update_core_mail'] ?? null;
+    unset($GLOBALS['openstream_auto_update_core_mail']);
+    if (is_array($core) && method_exists('WP_Automatic_Updater', 'send_email')) {
+        try {
+            $method = new ReflectionMethod('WP_Automatic_Updater', 'send_email');
+            $method->setAccessible(true);
+            $method->invoke(new WP_Automatic_Updater(), ...$core);
+        } catch (Throwable $e) {
+            error_log('[openstream-auto-updates] core update mail failed: ' . $e->getMessage());
+        }
     }
-    try {
-        $method = new ReflectionMethod('WP_Automatic_Updater', 'after_plugin_theme_update');
-        $method->setAccessible(true);
-        $method->invoke(new WP_Automatic_Updater(), $results);
-    } catch (Throwable $e) {
-        error_log('[openstream-auto-updates] plugin mail after core update failed: ' . $e->getMessage());
+    if (is_array($results) && (!empty($results['plugin']) || !empty($results['theme']))
+        && method_exists('WP_Automatic_Updater', 'after_plugin_theme_update')) {
+        try {
+            $method = new ReflectionMethod('WP_Automatic_Updater', 'after_plugin_theme_update');
+            $method->setAccessible(true);
+            $method->invoke(new WP_Automatic_Updater(), $results);
+        } catch (Throwable $e) {
+            error_log('[openstream-auto-updates] plugin/theme update mail failed: ' . $e->getMessage());
+        }
     }
+    $GLOBALS['openstream_auto_update_mail_now'] = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1157,7 +1213,7 @@ function openstream_auto_update_check_site($results): void
         : ($after === [] ? 'After the rollback the site check passes again.'
             : "After the rollback the site check STILL fails – please check the site now:\n- " . implode("\n- ", $after));
     $to = openstream_auto_update_email();
-    wp_mail(
+    openstream_auto_update_safe_mail(
         is_email($to) ? $to : (string) get_site_option('admin_email'),
         '[' . wp_parse_url($site, PHP_URL_HOST) . '] Auto-update ' . ($restored !== [] && $after === [] ? 'rolled back' : 'broke the site'),
         implode("\n", $lines) . "\n\nSite: " . $site
@@ -1407,7 +1463,7 @@ function openstream_auto_update_broken_run_mail(array $marker): void
     error_log('[openstream-auto-updates] the run started ' . $started . ' broke off'
         . (!empty($marker['error']) ? ': ' . $marker['error'] : ''));
     $to = openstream_auto_update_email();
-    wp_mail(
+    openstream_auto_update_safe_mail(
         is_email($to) ? $to : (string) get_site_option('admin_email'),
         '[' . wp_parse_url($site, PHP_URL_HOST) . '] Auto-update run broke off',
         'The auto-update run started ' . $started . ' never reached its end: no site check or rollback,'
@@ -1689,7 +1745,7 @@ function openstream_auto_update_git_fail(string $what, string $output): void
     error_log('[openstream-auto-updates] ' . $what . ': ' . $output);
     $GLOBALS['openstream_auto_update_git_error'] = $what;
     $to = openstream_auto_update_email();
-    wp_mail(
+    openstream_auto_update_safe_mail(
         is_email($to) ? $to : (string) get_site_option('admin_email'),
         '[' . wp_parse_url($site, PHP_URL_HOST) . '] Auto-update: ' . $what,
         $what . "\n\nSite: " . $site . "\nDirectory: " . ABSPATH . "\n\nOutput:\n" . $output

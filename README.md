@@ -366,6 +366,13 @@ WordPress' own update mails stay as they are, with these optional additions:
 - the plugin/theme mail is also sent when core was updated in the same run (WordPress
   skips it in that case).
 
+The mails are sent at the very end of the run, after site check, commit and log, each
+wrapped in its own `try/catch`. WordPress sends them in the middle of the run, through
+whatever mail plugin is active – possibly one that has just updated itself, with its old
+classes still loaded next to the new files. A fatal error there used to end the whole run
+(FluentSMTP 2.4.5 → 2.5.0: `Class "…\ServerReplies" not found`); now at most the mail is
+lost, and the error goes to the PHP error log.
+
 ### Commit and push from production
 
 With `OPENSTREAM_AUTO_UPDATE_TICKET` set and the install directory being a Git
