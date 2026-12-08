@@ -2,8 +2,8 @@
 /**
  * Plugin Name: Openstream Auto-Update Guard
  * Plugin URI:  https://github.com/openstream/wp-auto-update-guard
- * Description: Safe WordPress auto-updates: core minor/security releases only, plugins and themes only within the same major version, translations always. Plugins wait for the version they depend on, themes and their paid add-ons only move together; a site check after each run rolls back what broke it. Works in Git checkouts and can commit and push the updates straight from production.
- * Version:     1.25.0
+ * Description: Safe WordPress auto-updates: core minor/security releases only, plugins and themes only within the same major version, translations along with them or weekly. Plugins wait for the version they depend on, themes and their paid add-ons only move together; a site check after each run rolls back what broke it. Works in Git checkouts and can commit and push the updates straight from production.
+ * Version:     1.26.0
  * Author:      Openstream Internet Solutions
  * Author URI:  https://www.openstream.ch
  * License:     GPL-2.0-or-later
@@ -28,6 +28,7 @@
  *   define('OPENSTREAM_AUTO_UPDATE_GOODLAYERS', 'goodlayers-core,goodlayers-core-portfolio'); // GoodLayers theme plugins as regular updates (true = all)
  *   define('OPENSTREAM_AUTO_UPDATE_TGMPA', 'goya-core,js_composer,revslider'); // plugins bundled with the theme (TGMPA) as regular updates (true = all)
  *   define('OPENSTREAM_AUTO_UPDATE_UNBLOCK', 'wp-rocket');         // plugins that switch off their own auto-updates: the toggle decides again
+ *   define('OPENSTREAM_AUTO_UPDATE_TRANSLATION_DAYS', 7);          // translations without a code update at most every N days (0 = every run)
  */
 
 defined('ABSPATH') || exit;
@@ -118,7 +119,64 @@ add_filter('allow_minor_auto_core_updates', '__return_true', 99);
 add_filter('allow_major_auto_core_updates', '__return_false', 99);
 add_filter('allow_dev_auto_core_updates', '__return_false', 99);
 
-add_filter('auto_update_translation', '__return_true');
+// Translations: on most sites a new language pack arrives almost every day, and each run
+// meant a commit, a log entry and a cache flush. They go along whenever the same run
+// updates core, a plugin or a theme (translations come last in a run), otherwise at most
+// every OPENSTREAM_AUTO_UPDATE_TRANSLATION_DAYS days (default 7, 0 = every run).
+add_action('upgrader_process_complete', 'openstream_auto_update_note_code_update', 1, 2);
+add_filter('auto_update_translation', 'openstream_auto_update_translation_due', 10, 2);
+add_action('automatic_updates_complete', 'openstream_auto_update_translations_done', 1);
+
+/** Remember that this automatic run updated core, a plugin or a theme successfully. */
+function openstream_auto_update_note_code_update($upgrader, $hook_extra = []): void
+{
+    if (in_array($hook_extra['type'] ?? '', ['core', 'plugin', 'theme'], true)
+        && is_object($upgrader) && isset($upgrader->skin) && $upgrader->skin instanceof Automatic_Upgrader_Skin
+        && !empty($upgrader->result) && !is_wp_error($upgrader->result)) {
+        $GLOBALS['openstream_auto_update_code_updated'] = true;
+    }
+}
+
+function openstream_auto_update_translation_days(): int
+{
+    return defined('OPENSTREAM_AUTO_UPDATE_TRANSLATION_DAYS') ? max(0, (int) OPENSTREAM_AUTO_UPDATE_TRANSLATION_DAYS) : 7;
+}
+
+function openstream_auto_update_translation_due($update, $item = null): bool
+{
+    $days = openstream_auto_update_translation_days();
+    if ($days === 0 || !empty($GLOBALS['openstream_auto_update_code_updated'])) {
+        return true;
+    }
+    $last = get_site_option('openstream_auto_update_translations_last', false);
+    if ($last === false) {
+        // First run with this version: start from the last translation run in the update log.
+        $last = 0;
+        foreach ((array) get_site_option('openstream_auto_update_log', []) as $e) {
+            if (is_array($e) && ($e['type'] ?? '') === 'translation' && ($e['result'] ?? '') === 'updated') {
+                $last = max($last, (int) strtotime((string) ($e['time'] ?? '')));
+            }
+        }
+        update_site_option('openstream_auto_update_translations_last', $last);
+    }
+    $last = (int) $last;
+    if (time() - $last >= $days * DAY_IN_SECONDS) {
+        return true;
+    }
+    if (empty($GLOBALS['openstream_auto_update_translations_deferred'])) {
+        $GLOBALS['openstream_auto_update_translations_deferred'] = true;
+        error_log('[openstream-auto-updates] translations deferred until ' . gmdate('Y-m-d H:i', $last + $days * DAY_IN_SECONDS) . ' UTC or the next code update');
+    }
+    return false;
+}
+
+/** @param array $results */
+function openstream_auto_update_translations_done($results): void
+{
+    if (!empty($results['translation'])) {
+        update_site_option('openstream_auto_update_translations_last', time());
+    }
+}
 
 // Plugins that switch off their own auto-updates (WP Rocket returns false for itself at
 // priority 10): with OPENSTREAM_AUTO_UPDATE_UNBLOCK the WordPress toggle decides again, and

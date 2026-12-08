@@ -6,7 +6,7 @@ that is likely to break a site.
 
 - **Core:** minor and security releases only (e.g. 6.8.2 → 6.8.3), never a major release.
 - **Plugins and themes:** only within the same major version (9.4 → 9.8, not 9.x → 10.0).
-- **Translations:** always.
+- **Translations:** along with core/plugin/theme updates, otherwise at most once a week.
 - **Inactive plugins/themes:** always updated (they are not loaded and cannot break the site).
 - **Works in Git checkouts:** WordPress normally disables auto-updates silently as soon as
   it finds a `.git` directory. This plugin lifts that block and can commit and push every
@@ -313,6 +313,16 @@ the next check). `by` and `reason` are optional and only for whoever looks at th
 While paused, WordPress runs no automatic updates at all – core, plugins, themes and
 translations.
 
+### Translations
+
+On most sites a new language pack arrives almost every day, and every run meant a commit,
+a log entry and a cache flush. Translations therefore go along whenever the same run
+updates core, a plugin or a theme (WordPress installs translations last in a run), and
+otherwise at most every 7 days (`OPENSTREAM_AUTO_UPDATE_TRANSLATION_DAYS`, `0` = every run
+as before). The time of the last run with translations is kept in the option
+`openstream_auto_update_translations_last`; a deferred run writes
+`translations deferred until …` to the PHP error log.
+
 ### Cache flush
 
 After every run that changed something, the object cache and common page caches are
@@ -393,6 +403,7 @@ All constants are optional and go into `wp-config.php`:
 | `OPENSTREAM_AUTO_UPDATE_GOODLAYERS` | – | GoodLayers theme plugins as regular updates: comma list of slugs or `true` for all |
 | `OPENSTREAM_AUTO_UPDATE_TGMPA` | – | Plugins bundled with the theme (TGMPA) as regular updates: comma list of slugs or `true` for all |
 | `OPENSTREAM_AUTO_UPDATE_UNBLOCK` | – | Comma list of plugin slugs whose own "no auto-updates" filter is overruled (e.g. `wp-rocket`) |
+| `OPENSTREAM_AUTO_UPDATE_TRANSLATION_DAYS` | `7` | Translations without a code update at most every N days (`0` = every run) |
 | `OPENSTREAM_DASHBOARD_URL` | openstream's service | Base URL of the risk API |
 | `OPENSTREAM_DASHBOARD_TOKEN` | – | Token for the risk API; without it the cautious rule applies |
 | `OPENSTREAM_AUTO_UPDATE_ANY_ENV` | `false` | Also run outside production (testing only) |
