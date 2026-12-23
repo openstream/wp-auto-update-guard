@@ -3,7 +3,7 @@
  * Plugin Name: Openstream Auto-Update Guard
  * Plugin URI:  https://github.com/openstream/wp-auto-update-guard
  * Description: Safe WordPress auto-updates: core minor/security releases only, plugins and themes only within the same major version, translations along with them or weekly. Plugins wait for the version they depend on, themes and their paid add-ons only move together; a site check after each run rolls back what broke it. Works in Git checkouts and can commit and push the updates straight from production.
- * Version:     1.27.0
+ * Version:     1.28.0
  * Author:      Openstream Internet Solutions
  * Author URI:  https://www.openstream.ch
  * License:     GPL-2.0-or-later
@@ -1632,13 +1632,24 @@ function openstream_auto_update_git_commit($results): void
     // does not change the repo). Do NOT pass them as :(exclude) pathspecs: if they are in
     // .gitignore as well, git add aborts with exit 1 after having staged files already.
     openstream_auto_update_local_excludes($root);
-    $out = openstream_auto_update_run($git . ' add -A -- . 2>&1', $code);
+
+    // Only the folders of what was updated: changes someone made by hand on production
+    // (e.g. a developer editing a plugin) must not end up under "Automatic updates" with
+    // a misleading message. They are reported instead (see below).
+    $paths = openstream_auto_update_git_paths(is_array($results) ? $results : [], $root, $git);
+    if ($paths === []) {
+        openstream_auto_update_git_foreign($root, $git);
+        return;
+    }
+    $spec = implode(' ', array_map('escapeshellarg', $paths));
+    $out = openstream_auto_update_run($git . ' add -A -- ' . $spec . ' 2>&1', $code);
     if ($code !== 0) {
         openstream_auto_update_git_fail('git add failed', $out);
         return;
     }
-    openstream_auto_update_run($git . ' diff --cached --quiet', $code);
+    openstream_auto_update_run($git . ' diff --cached --quiet -- ' . $spec, $code);
     if ($code === 0) {
+        openstream_auto_update_git_foreign($root, $git);
         return; // nothing new in the repo (e.g. only ignored files changed)
     }
 
@@ -1647,7 +1658,8 @@ function openstream_auto_update_git_commit($results): void
     $message = $subject . "\n\nUpdated by the WordPress auto-updater on production:\n- " . implode("\n- ", $updated) . "\n";
     $msgFile = wp_tempnam('openstream-auto-update-commit');
     file_put_contents($msgFile, $message);
-    $out = openstream_auto_update_run($git . ' commit -q -F ' . escapeshellarg($msgFile) . ' 2>&1', $code);
+    // With pathspec, so that anything staged by hand stays out of the commit as well.
+    $out = openstream_auto_update_run($git . ' commit -q -F ' . escapeshellarg($msgFile) . ' -- ' . $spec . ' 2>&1', $code);
     @unlink($msgFile);
     if ($code !== 0) {
         openstream_auto_update_git_fail('git commit failed', $out);
@@ -1660,6 +1672,94 @@ function openstream_auto_update_git_commit($results): void
     if ($code !== 0) {
         openstream_auto_update_git_fail('git push failed (the commit exists locally on production)', $out);
     }
+    openstream_auto_update_git_foreign($root, $git);
+}
+
+/**
+ * Repo-relative paths touched by the successful updates of this run: the plugin or theme
+ * folder (or single plugin file), for core the core files and folders, plus the language
+ * folder for core and translation updates. Only existing paths that .gitignore does not
+ * exclude (git add aborts on an ignored pathspec).
+ *
+ * @return string[]
+ */
+function openstream_auto_update_git_paths(array $results, string $root, string $git): array
+{
+    $abs = [];
+    foreach ($results as $type => $items) {
+        foreach ((array) $items as $r) {
+            $res = is_object($r) ? ($r->result ?? null) : null;
+            if (!$res || is_wp_error($res) || !isset($r->item) || openstream_auto_update_rolled_back_now((string) $type, $r->item)) {
+                continue;
+            }
+            $item = $r->item;
+            if ($type === 'plugin' && !empty($item->plugin)) {
+                $dir = dirname((string) $item->plugin);
+                $abs[] = WP_PLUGIN_DIR . '/' . ($dir === '.' ? (string) $item->plugin : $dir);
+            } elseif ($type === 'theme' && !empty($item->theme)) {
+                $abs[] = get_theme_root((string) $item->theme) . '/' . $item->theme;
+            } elseif ($type === 'translation') {
+                $abs[] = WP_LANG_DIR;
+            } elseif ($type === 'core') {
+                $abs[] = WP_LANG_DIR;
+                foreach (['wp-admin', 'wp-includes', 'index.php', 'license.txt', 'readme.html', 'xmlrpc.php'] as $f) {
+                    $abs[] = $root . '/' . $f;
+                }
+                foreach ((array) glob($root . '/wp-*.php') as $f) {
+                    if (basename((string) $f) !== 'wp-config.php') {
+                        $abs[] = (string) $f;
+                    }
+                }
+            }
+        }
+    }
+    $paths = [];
+    $prefix = rtrim(wp_normalize_path($root), '/') . '/';
+    foreach (array_unique($abs) as $path) {
+        $path = wp_normalize_path((string) $path);
+        if (strpos($path, $prefix) !== 0 || !file_exists($path)) {
+            continue; // outside the repository (e.g. Bedrock layouts) or gone
+        }
+        $rel = substr($path, strlen($prefix));
+        openstream_auto_update_run($git . ' check-ignore -q -- ' . escapeshellarg($rel), $code);
+        if ($code !== 0) {
+            $paths[] = $rel;
+        }
+    }
+    return $paths;
+}
+
+/**
+ * Changes outside the automatic commit (made by hand on production): one mail per new set
+ * of changes, so they get committed with a proper message instead of vanishing into the
+ * next "Automatic updates" commit. Their count goes into the update log.
+ */
+function openstream_auto_update_git_foreign(string $root, string $git): void
+{
+    $status = trim(openstream_auto_update_run($git . ' status --porcelain 2>/dev/null', $code));
+    if ($code !== 0) {
+        return;
+    }
+    $lines = $status === '' ? [] : explode("\n", $status);
+    $GLOBALS['openstream_auto_update_git_uncommitted'] = count($lines);
+    $hash = $lines === [] ? '' : md5($status);
+    if ($hash === (string) get_site_option('openstream_auto_update_git_foreign', '')) {
+        return;
+    }
+    update_site_option('openstream_auto_update_git_foreign', $hash);
+    if ($hash === '') {
+        return;
+    }
+    $site = home_url();
+    $to = openstream_auto_update_email();
+    openstream_auto_update_safe_mail(
+        is_email($to) ? $to : (string) get_site_option('admin_email'),
+        '[' . wp_parse_url($site, PHP_URL_HOST) . '] Auto-update: ' . count($lines) . ' uncommitted change(s) not made by the updater',
+        "These changes on production were not made by the auto-updater and were left out of its commit:\n\n"
+            . implode("\n", array_slice($lines, 0, 30)) . (count($lines) > 30 ? "\n… (+" . (count($lines) - 30) . ' more)' : '')
+            . "\n\nSite: " . $site . "\nDirectory: " . ABSPATH
+            . "\n\nPlease commit them by hand with a fitting message (or revert them). This mail comes again only when the changes differ."
+    );
 }
 
 /** Exclude the updater folders from Git locally (.git/info/exclude). */
@@ -1809,7 +1909,7 @@ function openstream_auto_update_log_snapshot(): void
 {
     $GLOBALS['openstream_auto_update_before'] = openstream_auto_update_versions();
     unset($GLOBALS['openstream_auto_update_commit'], $GLOBALS['openstream_auto_update_git_error'],
-        $GLOBALS['openstream_auto_update_rolled_back_now']);
+        $GLOBALS['openstream_auto_update_git_uncommitted'], $GLOBALS['openstream_auto_update_rolled_back_now']);
 }
 
 /**
@@ -1890,6 +1990,7 @@ function openstream_auto_update_log_write($results): void
         'followup' => get_site_option('openstream_auto_update_followup') === 'running',
         'commit' => $GLOBALS['openstream_auto_update_commit'] ?? null,
         'git_error' => $GLOBALS['openstream_auto_update_git_error'] ?? null,
+        'git_uncommitted' => $GLOBALS['openstream_auto_update_git_uncommitted'] ?? null,
     ];
     $entries = [];
     $languages = [];

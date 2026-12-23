@@ -53,7 +53,7 @@ causes a fatal error. Also check:
 ### 2. Configure `wp-config.php`
 
 Back up the file **outside** the document root (a backup inside it would be untracked and
-end up in the next automatic commit), then add the constants you need (see
+reported by mail as a manual change after the next update run), then add the constants you need (see
 [Configuration](#configuration)). This is the setup openstream uses on its client sites:
 
 ```bash
@@ -382,11 +382,20 @@ repository, every run that changed tracked files ends with
 PROJ-123: Automatic updates: WordPress 6.8.3, contact-form-7 6.1.2, translations (de_DE)
 ```
 
-committed and pushed to `origin`. Everything not covered by `.gitignore` is committed;
-the updater's work folders (`wp-content/upgrade`, `wp-content/upgrade-temp-backup`) are
-excluded via `.git/info/exclude`. The plugin never pulls. If `git add`, `commit` or
-`push` fails, a mail goes to `OPENSTREAM_AUTO_UPDATE_EMAIL` (or the admin address) so
-someone can resolve it by hand.
+committed and pushed to `origin`. Only the paths of what was updated go into the commit:
+the plugin or theme folder, for core the core files (`wp-admin`, `wp-includes`, the root
+`wp-*.php` etc.), and `wp-content/languages` for core and translation updates – minus
+whatever `.gitignore` excludes. The updater's work folders (`wp-content/upgrade`,
+`wp-content/upgrade-temp-backup`) are excluded via `.git/info/exclude`. The plugin never
+pulls. If `git add`, `commit` or `push` fails, a mail goes to `OPENSTREAM_AUTO_UPDATE_EMAIL`
+(or the admin address) so someone can resolve it by hand.
+
+Changes someone made by hand on production (a developer editing a plugin, a stray backup
+file) stay out of the automatic commit, even if they were staged already. Instead the same
+address gets a mail listing them (`git status --porcelain`, up to 30 lines), once per new
+set of changes, so they can be committed with a fitting message. Their count is logged as
+`git_uncommitted`. Up to 1.27.0 such changes ended up in the next "Automatic updates"
+commit.
 
 Make sure your `.gitignore` covers uploads, caches and other runtime files, and that
 `wp-config.php` is not tracked.
@@ -435,7 +444,7 @@ Every run that changed something appends one entry per component to the site opt
 `openstream_auto_update_log` (not autoloaded; entries older than 400 days are dropped):
 
 ```json
-{"time": "2026-10-27T10:45:59+00:00", "followup": false, "commit": "b5ab3ad", "git_error": null,
+{"time": "2026-10-27T10:45:59+00:00", "followup": false, "commit": "b5ab3ad", "git_error": null, "git_uncommitted": 0,
  "type": "plugin", "slug": "contact-form-7", "name": "Contact Form 7",
  "from": "6.1.1", "to": "6.1.2", "result": "updated"}
 ```
